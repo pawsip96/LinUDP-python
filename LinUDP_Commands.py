@@ -9,11 +9,17 @@ focused on orchestration (which drives, in what order, with what values).
 import clr
 import sys
 import time
+import os
 
 
-# Add the folder containing LinUDP.dll to the path, then load the assembly.
-sys.path.append(r"C:\Program Files (x86)\LinMot LinUDP Driver and Testtool")
-clr.AddReference("LinUDP")
+
+def _base_dir():
+    # PyInstaller unpacks bundled files to sys._MEIPASS; in dev use the script folder
+    return getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+
+DLL_DIR = os.path.join(_base_dir(), "libs")
+sys.path.append(DLL_DIR)
+clr.AddReference(os.path.join(DLL_DIR, "LinUDP.dll"))
 
 try:
     from LinUDP import ACI  # type: ignore  # the Axis Communication Interface class from the DLL

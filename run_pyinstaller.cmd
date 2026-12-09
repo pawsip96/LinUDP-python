@@ -1,0 +1,1 @@
+pyinstaller --noconfirm --windowed --name TorqueMeasurementsApp --icon "ico\ypsn.ico" --add-data "ico\ypsn.ico;ico" --add-binary "libs\LinUDP.dll;libs" --hidden-import clr --collect-all pythonnet GUI.py

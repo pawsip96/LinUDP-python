@@ -9,8 +9,11 @@ Differences to main.py:
   * every wait loop checks the Stop request
   * time.sleep(2) after the rotary stop is replaced by a Yes/No question
   * progress and status are reported through callbacks
-  * the needle type (BD / CF) sets the target torque and the torque at
-    which the fast tightening phase ends (see NEEDLE_TYPES)
+  * BD needle: two torque options (blue / green, see BD_TORQUE_OPTIONS) set
+    the torque at which the fast tightening phase ends and the target torque
+  * CF needle: separate sequence taken from cf_needle.py (position-based
+    linear contact detection, rotate until the shut-off torque, 10 s hold,
+    pen swap pause, removal at the recorded assembly position)
   * the disassembly torque is NOT tracked live: after the CSV report is
     saved, the CSV is parsed, the minimum (most negative) torque value is
     taken and reported as an absolute value
@@ -29,14 +32,49 @@ LINEAR_DRIVE = "192.168.1.2"
 HOST_IP = "192.168.1.3"
 
 # Needle types. Selected in the GUI (or passed to AssemblyProcess).
-#   target_force : final tightening target torque [Nm]
-#   fast_torque  : torque at which the fast tightening phase ends [Nm]
+#   mode "bd": fast tightening + tightening to target (torque option applies)
+#   mode "cf": sequence from cf_needle.py (fixed shut-off torque)
 NEEDLE_TYPES = {
-    "BD needle": {"target_force": 0.063, "fast_torque": 0.03},
-    "CF needle": {"target_force": 0.02, "fast_torque": 0.01},
+    "BD needle": {"mode": "bd"},
+    "CF needle": {"mode": "cf"},
 }
+
+# BD needle torque options (the blue / green buttons in the GUI).
+#   fast_torque  : fast screwing torque limit - end of the fast phase [Nm]
+#   target_force : final tightening target torque [Nm]
+BD_TORQUE_OPTIONS = {
+    "blue":  {"fast_torque": 0.03, "target_force": 0.07},
+    "green": {"fast_torque": 0.05, "target_force": 0.063},
+}
+DEFAULT_BD_TORQUE_OPTION = "blue"
+
+# ---- CF needle settings (from cf_needle.py)
+CF_SHUTOFF_TORQUE_NM = 0.030
+CF_SAFETY_TORQUE_LIMIT_NM = 0.100
+CF_MAX_ANGLE_DEG = 3.0 * 360.0            # fault protection only
+CF_SPEED_DEG_S = 120.0
+CF_ACC = 100
+CF_DCC = 100
+CF_TIMEOUT_S = 30.0                       # fault protection only
+CF_HOLD_TIME_S = 10.0
+CF_POSITION_TOLERANCE_DEG = 3.0
+CF_TORQUE_SAMPLE_INTERVAL_S = 0.01
+CF_LINEAR_CURRENT_LOW = 2500
+CF_LINEAR_SAFETY_TARGET_MM = -50.0
+CF_CONTACT_MIN_POSITION_MM = -30.0
+CF_CONTACT_MOVEMENT_THRESHOLD_MM = 0.30
+CF_CONTACT_WINDOW_S = 1.0
+CF_CONTACT_TIMEOUT_S = 30.0
+CF_CONTACT_SAMPLE_INTERVAL_S = 0.05
+CF_SAFETY_POSITION_TOLERANCE_MM = 0.5
+CF_DISASSEMBLY_TURNS = 3.0
+CF_DISASSEMBLY_TOTAL_ANGLE_DEG = CF_DISASSEMBLY_TURNS * 360.0
+CF_DISASSEMBLY_SLOW_ANGLE = -5
+CF_DISASSEMBLY_SLOW_SPEED_RAW = 10 / 10000
+CF_DISASSEMBLY_SLOW_TIME_S = 5.0
+CF_DISASSEMBLY_FAST_SPEED_RAW = 360 / 10000
 MESSAGE_DELAY = 0.1
-REPORTS_DIR = "reports"
+REPORTS_DIR = os.path.join(os.path.expanduser("~"), "Documents", "AssemblyReports")
 
 # Which CSV column holds the torque?
 #   None  -> auto-detect: first column whose header contains "torque" or "force"
@@ -113,7 +151,7 @@ def read_min_torque(csv_path, column=TORQUE_COLUMN):
 
 
 class AssemblyProcess:
-    STEPS = [
+    BD_STEPS = [
         "Connecting",
         "Starting drives",
         "Homing linear drive",
@@ -128,9 +166,28 @@ class AssemblyProcess:
         "Closing connection",
     ]
 
+    CF_STEPS = [
+        "Connecting",
+        "Starting drives",
+        "Homing linear drive",
+        "Resetting rotary position",
+        "Moving linear drive down",
+        "Tightening (to shut-off torque)",
+        "Holding assembled position",
+        "Retracting linear drive",
+        "Waiting for assembly torque transfer",
+        "Waiting for pen reinstall",
+        "Moving to assembly position",
+        "Disassembly",
+        "Saving report",
+        "Closing connection",
+    ]
+    STEPS = BD_STEPS                    # kept for compatibility
+
     def __init__(self, cmds, scope, graph_cls, status, progress, ask_yes_no,
                  stop_event, torque_cb=None, error_cb=None, stop_wait=1.0,
                  linear_home_timeout=120.0, needle="BD needle",
+                 torque_option=DEFAULT_BD_TORQUE_OPTION,
                  wait_for_assembly_transfer=None,
                  disassembly_torque_ready_cb=None):
         self.cmds = cmds
@@ -150,8 +207,18 @@ class AssemblyProcess:
         self.stop_wait = stop_wait
         self.linear_home_timeout = linear_home_timeout
         self.needle = needle
-        self.target_force = NEEDLE_TYPES[needle]["target_force"]
-        self.fast_torque = NEEDLE_TYPES[needle]["fast_torque"]
+        self.mode = NEEDLE_TYPES[needle]["mode"]          # "bd" or "cf"
+        self.torque_option = torque_option
+        if self.mode == "cf":
+            self.steps = self.CF_STEPS
+            self.target_force = CF_SHUTOFF_TORQUE_NM
+            self.fast_torque = None
+        else:
+            self.steps = self.BD_STEPS
+            opt = BD_TORQUE_OPTIONS[torque_option]
+            self.target_force = opt["target_force"]
+            self.fast_torque = opt["fast_torque"]
+        self._linear_off = False        # linear drive switched off (CF removal)
         self.graph = None
         self.png_path = None            # saved graph image, if found
         self.assembly_torque = None     # maximum sampled positive torque during tightening [Nm]
@@ -161,9 +228,9 @@ class AssemblyProcess:
 
     # ------------------------------------------------------------ helpers
     def _step(self, name):
-        idx = self.STEPS.index(name)
-        self.progress(idx / len(self.STEPS))
-        self.status(f"Step {idx + 1}/{len(self.STEPS)}: {name}")
+        idx = self.steps.index(name)
+        self.progress(idx / len(self.steps))
+        self.status(f"Step {idx + 1}/{len(self.steps)}: {name}")
 
     def _warn(self, text):
         print(text)
@@ -304,6 +371,15 @@ class AssemblyProcess:
         except Exception as e:
             self._warn(f"Error stopping scope: {e}")
 
+        # 0. CF removal switches the linear drive off - it must be on to move
+        if self._linear_off:
+            try:
+                c.switch_on(LINEAR_DRIVE)
+                time.sleep(1)
+                self._linear_off = False
+            except Exception as e:
+                self._warn(f"Error switching on linear drive: {e}")
+
         # 1. linear drive to 0 - and really wait until it is there
         try:
             self.status("Linear drive returning to 0...")
@@ -329,12 +405,293 @@ class AssemblyProcess:
         except Exception as e:
             self._warn(f"Error closing connection: {e}")
 
+    # ------------------------------------------------- BD sequence
+    def _run_bd_sequence(self, report_path):
+        c = self.cmds
+        # --- assembly
+        self._step("Resetting rotary position")
+        self._reset_rotary()
+        self._sleep(MESSAGE_DELAY)
+
+        self._step("Moving linear drive down")
+        c.set_ram(LINEAR_DRIVE, '13A6', 600)
+        self._sleep(MESSAGE_DELAY)
+        c.send_mc_Absolute_VAI(LINEAR_DRIVE, -40, 0.01, 1, 1)
+        self._await_position(LINEAR_DRIVE, -30, 0.5)
+
+        self.scope.start()
+        self._scope_running = True
+        self._sleep(MESSAGE_DELAY)
+
+        self._step("Tightening (fast)")
+        self._track_assembly_torque = True
+        c.send_fc_VAI_IncActPosWithHigherForceCtrlLimitAndTargetForce(
+            ROTARY_DRIVE, 1600, 180, 100, 0.084, 0.085)
+        self._wait_torque(self.fast_torque, "Tightening (fast)")
+
+        self._step("Tightening (to target force)")
+        c.send_fc_VAI_IncActPosWithHigherForceCtrlLimitAndTargetForce(
+            ROTARY_DRIVE, 3 * 360, 2, 100, 0.084, 0.085)
+        self._wait_torque(self.target_force, "Tightening (to target)")
+        c.send_mc_stop(ROTARY_DRIVE)
+        # Include one final reading after stopping the rotary drive.
+        self._record_assembly_peak(c.get_measured_force(ROTARY_DRIVE))
+        self._track_assembly_torque = False
+        if self.assembly_torque is None:
+            raise RuntimeError("No assembly torque measurement was recorded.")
+
+        self._sleep(MESSAGE_DELAY)
+        c.send_mc_Absolute_VAI(LINEAR_DRIVE, 0, 0.01, 100, 100)
+        self._await_position(LINEAR_DRIVE, 0, 1)
+
+        # The operator must transfer the measured assembly torque before
+        # the dose-confirmation prompt is shown.
+        if self.wait_for_assembly_transfer is not None:
+            self._step("Waiting for assembly torque transfer")
+            transferred = self.wait_for_assembly_transfer(self.assembly_torque)
+            if not transferred:
+                self._check_stop()
+                raise ProcessAborted(
+                    "Assembly torque was not transferred - process aborted.")
+
+        # --- replaces time.sleep(2): ask the operator
+        self._step("Waiting for dose confirmation")
+        if not self.ask_yes_no("Was the dose applied?"):
+            raise ProcessAborted("Dose not applied - process aborted.")
+
+        c.send_mc_Absolute_VAI(LINEAR_DRIVE, -40, 0.01, 1, 1)
+        self._await_position(LINEAR_DRIVE, -30, 1)
+        self._sleep(1)
+
+        # --- disassembly
+        self._step("Disassembly")
+        c.send_mc_Relative_VAI(ROTARY_DRIVE, -5, 10 / 10000, 100, 100)
+        self._sleep(8)
+
+        c.send_mc_Absolute_VAI(ROTARY_DRIVE, -3, 60 / 10000, 0.1, 100)
+        self._await_position(ROTARY_DRIVE, -3, 1)
+
+        self.scope.stop()
+        self._scope_running = False
+
+        c.set_ram(LINEAR_DRIVE, '13A6', 1000)
+        self._sleep(MESSAGE_DELAY)
+        c.send_mc_Absolute_VAI(LINEAR_DRIVE, 0, 0.01, 100, 100)
+        self._await_position(LINEAR_DRIVE, 0, 0.5)
+
+        c.send_mc_Absolute_VAI(ROTARY_DRIVE, 0, 360 / 10000, 100, 100)
+        self._await_position(ROTARY_DRIVE, 0, 1)
+
+        # --- report: save CSV, then take the minimum torque from it
+        self._step("Saving report")
+        self.scope.convert()
+        self.scope.save_csv(report_path)
+        self._evaluate_disassembly_torque(report_path)
+
+
+    # ------------------------------------------------- CF helpers
+    def _await_position_timeout(self, drive, demand, tolerance=0.5,
+                                timeout_s=30.0):
+        """Wait until the drive is within +-tolerance of demand (Stop aware)."""
+        start = time.monotonic()
+        while True:
+            self._check_stop()
+            actual = self.cmds.get_actual_position(drive)
+            if demand - tolerance <= actual <= demand + tolerance:
+                return
+            if time.monotonic() - start > timeout_s:
+                raise TimeoutError(
+                    f"Position timeout on {drive}: actual={actual:.4f}, "
+                    f"demand={demand:.4f}")
+            time.sleep(0.1)
+
+    def _await_linear_contact(self):
+        """
+        Position-based contact detection (from cf_needle.py): contact is
+        accepted when the linear axis, inside the plausible contact region,
+        moves no more than the threshold during one observation window.
+        The command towards the safety target stays active afterwards.
+        """
+        c = self.cmds
+        start = time.monotonic()
+        window_start = start
+        window_start_pos = c.get_actual_position(LINEAR_DRIVE)
+        while True:
+            self._sleep(CF_CONTACT_SAMPLE_INTERVAL_S)
+            now = time.monotonic()
+            pos = c.get_actual_position(LINEAR_DRIVE)
+
+            if pos <= CF_LINEAR_SAFETY_TARGET_MM + CF_SAFETY_POSITION_TOLERANCE_MM:
+                c.send_mc_stop(LINEAR_DRIVE)
+                raise RuntimeError(
+                    "Linear safety endpoint reached before contact was "
+                    f"detected: actual={pos:.3f} mm, "
+                    f"endpoint={CF_LINEAR_SAFETY_TARGET_MM:.3f} mm.")
+            if now - start >= CF_CONTACT_TIMEOUT_S:
+                c.send_mc_stop(LINEAR_DRIVE)
+                raise TimeoutError(
+                    "Linear contact was not detected within "
+                    f"{CF_CONTACT_TIMEOUT_S:.1f} seconds. "
+                    f"Last position={pos:.3f} mm.")
+            if now - window_start >= CF_CONTACT_WINDOW_S:
+                movement = abs(pos - window_start_pos)
+                if (pos <= CF_CONTACT_MIN_POSITION_MM
+                        and movement <= CF_CONTACT_MOVEMENT_THRESHOLD_MM):
+                    print(f"Linear contact detected at {pos:.3f} mm.")
+                    return pos
+                window_start = now
+                window_start_pos = pos
+
+    # ------------------------------------------------- CF sequence
+    def _run_cf_sequence(self, report_path):
+        """CF needle process, following cf_needle.py."""
+        c = self.cmds
+
+        # --- assembly
+        self._step("Resetting rotary position")
+        self._reset_rotary()
+        self._sleep(MESSAGE_DELAY)
+
+        self._step("Moving linear drive down")
+        c.set_ram(LINEAR_DRIVE, '13A6', CF_LINEAR_CURRENT_LOW)
+        self._sleep(MESSAGE_DELAY)
+        c.send_mc_Absolute_VAI(LINEAR_DRIVE, CF_LINEAR_SAFETY_TARGET_MM,
+                               0.01, 1, 1)
+        self._await_linear_contact()
+
+        self.scope.start()
+        self._scope_running = True
+        self._sleep(MESSAGE_DELAY)
+
+        self._step("Tightening (to shut-off torque)")
+        self._track_assembly_torque = True
+        start_pos = c.get_actual_position(ROTARY_DRIVE)
+        increment = CF_MAX_ANGLE_DEG / 10.0
+        target_pos = start_pos + increment
+        c.send_mc_Relative_VAI(ROTARY_DRIVE, increment,
+                               CF_SPEED_DEG_S / 10000, CF_ACC, CF_DCC)
+        t0 = time.monotonic()
+        last_ui = 0.0
+        while True:
+            self._check_stop()
+            now = time.monotonic()
+            elapsed = now - t0
+            torque = c.get_measured_force(ROTARY_DRIVE)
+            pos = c.get_actual_position(ROTARY_DRIVE)
+            self._record_assembly_peak(torque)
+
+            if now - last_ui > 0.2:
+                self.status(f"Tightening: {torque:.4f} / "
+                            f"{CF_SHUTOFF_TORQUE_NM:.4f} Nm")
+                last_ui = now
+            if torque >= CF_SHUTOFF_TORQUE_NM:
+                c.send_mc_stop(ROTARY_DRIVE)
+                break
+            if torque >= CF_SAFETY_TORQUE_LIMIT_NM:
+                c.send_mc_stop(ROTARY_DRIVE)
+                raise RuntimeError(
+                    f"Safety torque limit reached: {torque:.6f} Nm >= "
+                    f"{CF_SAFETY_TORQUE_LIMIT_NM:.6f} Nm. Assembly stopped.")
+            if abs(pos - target_pos) * 10.0 <= CF_POSITION_TOLERANCE_DEG:
+                c.send_mc_stop(ROTARY_DRIVE)
+                raise RuntimeError(
+                    "Shut-off torque was not reached within the maximum "
+                    f"rotation. Last torque={torque:.6f} Nm; required="
+                    f"{CF_SHUTOFF_TORQUE_NM:.6f} Nm.")
+            if elapsed >= CF_TIMEOUT_S:
+                c.send_mc_stop(ROTARY_DRIVE)
+                raise TimeoutError(
+                    f"Shut-off assembly exceeded its timeout of "
+                    f"{CF_TIMEOUT_S:.1f} s. Last torque={torque:.6f} Nm.")
+            time.sleep(CF_TORQUE_SAMPLE_INTERVAL_S)
+
+        c.send_mc_stop(ROTARY_DRIVE)
+        self._record_assembly_peak(c.get_measured_force(ROTARY_DRIVE))
+        self._track_assembly_torque = False
+        if self.assembly_torque is None:
+            raise RuntimeError("No assembly torque measurement was recorded.")
+
+        # --- hold, then remember the linear position for the removal phase
+        self._step("Holding assembled position")
+        self._sleep(CF_HOLD_TIME_S)
+        assembly_linear_pos = c.get_actual_position(LINEAR_DRIVE)
+
+        # --- retract
+        self._step("Retracting linear drive")
+        c.send_mc_stop(ROTARY_DRIVE)
+        self._sleep(MESSAGE_DELAY)
+        c.set_ram(LINEAR_DRIVE, '13A6', 1000)
+        self._sleep(MESSAGE_DELAY)
+        c.send_mc_Absolute_VAI(LINEAR_DRIVE, 0, 0.01, 100, 100)
+        self._await_position_timeout(LINEAR_DRIVE, 0)
+
+        # operator must transfer the assembly torque first
+        if self.wait_for_assembly_transfer is not None:
+            self._step("Waiting for assembly torque transfer")
+            transferred = self.wait_for_assembly_transfer(self.assembly_torque)
+            if not transferred:
+                self._check_stop()
+                raise ProcessAborted(
+                    "Assembly torque was not transferred - process aborted.")
+
+        # replaces the READY prompt of cf_needle.py
+        self._step("Waiting for pen reinstall")
+        if not self.ask_yes_no(
+                "Remove the pen and perform the required measurements, then "
+                "reinstall the same pen in the machine.\n\n"
+                "Is the pen reinstalled? Start removal?"):
+            raise ProcessAborted("Pen not reinstalled - process aborted.")
+
+        self._step("Moving to assembly position")
+        c.set_ram(LINEAR_DRIVE, '13A6', CF_LINEAR_CURRENT_LOW)
+        self._sleep(MESSAGE_DELAY)
+        c.send_mc_Absolute_VAI(LINEAR_DRIVE, assembly_linear_pos, 0.01, 1, 1)
+        self._await_position_timeout(LINEAR_DRIVE, assembly_linear_pos)
+        self._sleep(MESSAGE_DELAY)
+        c.switch_off(LINEAR_DRIVE)
+        self._linear_off = True
+
+        # --- removal: slow start, then fast to 3 turns
+        self._step("Disassembly")
+        removal_start = c.get_actual_position(ROTARY_DRIVE)
+        removal_target = removal_start - CF_DISASSEMBLY_TOTAL_ANGLE_DEG / 10.0
+        c.send_mc_Relative_VAI(ROTARY_DRIVE, CF_DISASSEMBLY_SLOW_ANGLE,
+                               CF_DISASSEMBLY_SLOW_SPEED_RAW, 100, 100)
+        self._sleep(CF_DISASSEMBLY_SLOW_TIME_S)
+        c.send_mc_stop(ROTARY_DRIVE)
+        self._sleep(MESSAGE_DELAY)
+        after_slow = c.get_actual_position(ROTARY_DRIVE)
+        c.send_mc_Relative_VAI(ROTARY_DRIVE, removal_target - after_slow,
+                               CF_DISASSEMBLY_FAST_SPEED_RAW, 100, 100)
+        self._await_position_timeout(ROTARY_DRIVE, removal_target, 0.3)
+        c.send_mc_stop(ROTARY_DRIVE)
+
+        self.scope.stop()
+        self._scope_running = False
+
+        c.switch_on(LINEAR_DRIVE)
+        self._linear_off = False
+        self._sleep(1)
+        c.set_ram(LINEAR_DRIVE, '13A6', 1000)
+        self._sleep(MESSAGE_DELAY)
+        c.send_mc_Absolute_VAI(LINEAR_DRIVE, 0, 0.01, 100, 100)
+        self._await_position_timeout(LINEAR_DRIVE, 0)
+        c.send_mc_Absolute_VAI(ROTARY_DRIVE, 0, 360 / 10000, 100, 100)
+        self._await_position_timeout(ROTARY_DRIVE, 0, 0.3)
+
+        # --- report
+        self._step("Saving report")
+        self.scope.convert()
+        self.scope.save_csv(report_path)
+        self._evaluate_disassembly_torque(report_path)
+
     # ----------------------------------------------------------------- run
     def run(self):
         c = self.cmds
         self.assembly_torque = None
         self.disassembly_torque = None
         self._track_assembly_torque = False
+        self._linear_off = False
         self.png_path = None
         self.torque_cb(None)
 
@@ -368,85 +725,10 @@ class AssemblyProcess:
             c.home_drive(LINEAR_DRIVE)
             self._sleep(MESSAGE_DELAY)
 
-            # --- assembly
-            self._step("Resetting rotary position")
-            self._reset_rotary()
-            self._sleep(MESSAGE_DELAY)
-
-            self._step("Moving linear drive down")
-            c.set_ram(LINEAR_DRIVE, '13A6', 600)
-            self._sleep(MESSAGE_DELAY)
-            c.send_mc_Absolute_VAI(LINEAR_DRIVE, -40, 0.01, 1, 1)
-            self._await_position(LINEAR_DRIVE, -30, 0.5)
-
-            self.scope.start()
-            self._scope_running = True
-            self._sleep(MESSAGE_DELAY)
-
-            self._step("Tightening (fast)")
-            self._track_assembly_torque = True
-            c.send_fc_VAI_IncActPosWithHigherForceCtrlLimitAndTargetForce(
-                ROTARY_DRIVE, 1600, 180, 100, 0.084, 0.085)
-            self._wait_torque(self.fast_torque, "Tightening (fast)")
-
-            self._step("Tightening (to target force)")
-            c.send_fc_VAI_IncActPosWithHigherForceCtrlLimitAndTargetForce(
-                ROTARY_DRIVE, 3 * 360, 2, 100, 0.084, 0.085)
-            self._wait_torque(self.target_force, "Tightening (to target)")
-            c.send_mc_stop(ROTARY_DRIVE)
-            # Include one final reading after stopping the rotary drive.
-            self._record_assembly_peak(c.get_measured_force(ROTARY_DRIVE))
-            self._track_assembly_torque = False
-            if self.assembly_torque is None:
-                raise RuntimeError("No assembly torque measurement was recorded.")
-
-            self._sleep(MESSAGE_DELAY)
-            c.send_mc_Absolute_VAI(LINEAR_DRIVE, 0, 0.01, 100, 100)
-            self._await_position(LINEAR_DRIVE, 0, 1)
-
-            # The operator must transfer the measured assembly torque before
-            # the dose-confirmation prompt is shown.
-            if self.wait_for_assembly_transfer is not None:
-                self._step("Waiting for assembly torque transfer")
-                transferred = self.wait_for_assembly_transfer(self.assembly_torque)
-                if not transferred:
-                    self._check_stop()
-                    raise ProcessAborted(
-                        "Assembly torque was not transferred - process aborted.")
-
-            # --- replaces time.sleep(2): ask the operator
-            self._step("Waiting for dose confirmation")
-            if not self.ask_yes_no("Was the dose applied?"):
-                raise ProcessAborted("Dose not applied - process aborted.")
-
-            c.send_mc_Absolute_VAI(LINEAR_DRIVE, -40, 0.01, 1, 1)
-            self._await_position(LINEAR_DRIVE, -30, 1)
-            self._sleep(1)
-
-            # --- disassembly
-            self._step("Disassembly")
-            c.send_mc_Relative_VAI(ROTARY_DRIVE, -5, 10 / 10000, 100, 100)
-            self._sleep(8)
-
-            c.send_mc_Absolute_VAI(ROTARY_DRIVE, -3, 60 / 10000, 0.1, 100)
-            self._await_position(ROTARY_DRIVE, -3, 1)
-
-            self.scope.stop()
-            self._scope_running = False
-
-            c.set_ram(LINEAR_DRIVE, '13A6', 1000)
-            self._sleep(MESSAGE_DELAY)
-            c.send_mc_Absolute_VAI(LINEAR_DRIVE, 0, 0.01, 100, 100)
-            self._await_position(LINEAR_DRIVE, 0, 0.5)
-
-            c.send_mc_Absolute_VAI(ROTARY_DRIVE, 0, 360 / 10000, 100, 100)
-            self._await_position(ROTARY_DRIVE, 0, 1)
-
-            # --- report: save CSV, then take the minimum torque from it
-            self._step("Saving report")
-            self.scope.convert()
-            self.scope.save_csv(report_path)
-            self._evaluate_disassembly_torque(report_path)
+            if self.mode == "cf":
+                self._run_cf_sequence(report_path)
+            else:
+                self._run_bd_sequence(report_path)
 
             ok = True
             final_msg = "Finished successfully."
