@@ -339,8 +339,8 @@ class App:
         # ---------- fixed (CF) card
         for n in other:
             cfg = NEEDLE_TYPES[n]
-            fast = cfg.get("fast_torque", 0.05)
-            target = cfg.get("target_force", 0.063)
+            fast = cfg.get("fast_torque", 0.03)
+            target = cfg.get("target_force", 0.03)
             card = tk.Frame(parent, highlightthickness=2, bd=0)
             card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
             head = tk.Frame(card)
@@ -352,20 +352,21 @@ class App:
             body = tk.Frame(card)
             body.pack(fill="x", padx=14, pady=(8, 10))
             chips, texts = [], []
-            for col, (c, v) in enumerate((("Fast limit:", f"{fast:g} Nm"),
-                                          ("Target:", f"{target:g} Nm"))):
-                chip = tk.Label(body, text=c, font=(FONT, 12), padx=8, pady=3)
-                chip.grid(row=0, column=col * 2, padx=(0, 10 if col == 0 else 8))
-                val = tk.Label(body, text=v, font=(FONT, 12))
-                val.grid(row=0, column=col * 2 + 1, padx=(0, 16))
-                chips.append(chip)
-                texts.append(val)
-            self.cards[n] = dict(
-                frame=card, icon=icon, title=title, kind="fixed", chips=chips,
-                frames=[head, body], labels=[title] + texts)
-            break  # only one fixed needle card is laid out
+            for n in other:
+                card = tk.Frame(parent, highlightthickness=2, bd=0)
+                card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
+                head = tk.Frame(card)
+                head.pack(fill="x", padx=14, pady=(10, 10))
+                icon = tk.Canvas(head, width=24, height=24, highlightthickness=0)
+                icon.pack(side="left")
+                title = tk.Label(head, text=n, font=(FONT, 16, "bold"))
+                title.pack(side="left", padx=(8, 0))
+                self.cards[n] = dict(
+                    frame=card, icon=icon, title=title, kind="fixed", chips=[],
+                    frames=[head], labels=[title])
+                break
 
-        # clicking anywhere on a card (except the radio buttons) selects it
+                # clicking anywhere on a card (except the radio buttons) selects it
         for n, c in self.cards.items():
             self._bind_click(c["frame"], n)
 

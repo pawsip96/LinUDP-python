@@ -431,7 +431,7 @@ class AssemblyProcess:
 
         self._step("Tightening (to target force)")
         c.send_fc_VAI_IncActPosWithHigherForceCtrlLimitAndTargetForce(
-            ROTARY_DRIVE, 3 * 360, 2, 100, 0.084, 0.085)
+            ROTARY_DRIVE, 3 * 360, 7, 100, 0.084, 0.085)
         self._wait_torque(self.target_force, "Tightening (to target)")
         c.send_mc_stop(ROTARY_DRIVE)
         # Include one final reading after stopping the rotary drive.
@@ -710,6 +710,7 @@ class AssemblyProcess:
         ok = False
         final_msg = ""
         error_text = None
+        SWITCH_CYCLE_DELAY_S = 2.0  # pause between switch on / off / on (seconds)
 
         try:
             # --- startup
@@ -717,6 +718,18 @@ class AssemblyProcess:
             for d in (ROTARY_DRIVE, LINEAR_DRIVE):
                 c.acknowledge_errors(d)
                 self._sleep(MESSAGE_DELAY)
+
+            # switch on -> off -> on, with a delay between each step
+            for d in (ROTARY_DRIVE, LINEAR_DRIVE):
+                c.switch_on(d)
+                self._sleep(MESSAGE_DELAY)
+            self._sleep(SWITCH_CYCLE_DELAY_S)
+
+            for d in (ROTARY_DRIVE, LINEAR_DRIVE):
+                c.switch_off(d)
+                self._sleep(MESSAGE_DELAY)
+            self._sleep(SWITCH_CYCLE_DELAY_S)
+
             for d in (ROTARY_DRIVE, LINEAR_DRIVE):
                 c.switch_on(d)
                 self._sleep(MESSAGE_DELAY)
