@@ -1,18 +1,31 @@
 """
 gui_app.py
 
-  python gui_app.py          -> PRODUCTION: real drives only, no simulation,
-                                no graph button.
-  python gui_app.py --dev    -> DEV MODE: adds a "Simulation mode" checkbox
-                                (fake drives from sim_backend.py) and a
-                                "Show graph" button.
+  python gui_app.py                 -> PRODUCTION (English): real drives only,
+                                       no simulation, no graph button.
+  python gui_app.py --lang de       -> PRODUCTION (German)
+  python gui_app.py --dev           -> DEV MODE: adds a "Simulation mode"
+                                       checkbox (fake drives from
+                                       sim_backend.py) and a "Show graph" button.
+  python gui_app.py --dev --lang de -> DEV MODE in German
+
+The language can be switched at any time with the language button in the
+top-right corner of the window (not while a cycle is running). The choice is
+saved per user and restored at the next start:
+    Windows : %APPDATA%\\TorqueMeasurementApp\\settings.json
+    macOS   : ~/Library/Application Support/TorqueMeasurementApp/settings.json
+    Linux   : ~/.config/TorqueMeasurementApp/settings.json
+Start-up language priority: --lang  >  saved choice  >  environment variable
+TORQUE_APP_LANG  >  English.
 
 In production mode sim_backend.py is never imported, so you can leave
 that file out of the production install entirely.
 """
 import argparse
+import json
 import os
 import queue
+import re
 import threading
 import time
 import tkinter as tk
@@ -33,6 +46,191 @@ except ImportError:
 
 from process import (AssemblyProcess, ROTARY_DRIVE, NEEDLE_TYPES,
                      BD_TORQUE_OPTIONS, DEFAULT_BD_TORQUE_OPTION)
+
+# ------------------------------------------------------------------ language
+LANG = "en"  # set in __main__ from --lang / TORQUE_APP_LANG
+
+# The application name is NOT translated (same in every language).
+APP_NAME = "Torque Measurement App"
+
+STRINGS = {
+    "en": {
+        "dev_pill": "DEV MODE",
+        "sim_check": "Simulation mode (no hardware)",
+        "transfer_btn": "Transfer to Excel",
+        "show_graph": "Show graph",
+        "needle_box": "Needle Configuration & Limits",
+        "option": "Option {n}:",
+        "fast_limit": "Fast limit:",
+        "target": "Target:",
+        "cycle_box": "Cycle Control",
+        "start": "\u25B6   Start",
+        "stop": "\u25A0   Stop",
+        "progress_fmt": "Cycle Progress: {text}",
+        "ready": "Ready",
+        "results_box": "Measurement Results",
+        "assembly_torque": "Assembly torque:",
+        "removal_torque": "Removal torque:",
+        "stopping": "Stopping...",
+        "kind_assembly": "Assembly torque",
+        "kind_assembly_mid": "assembly torque",
+        "kind_disassembly": "Disassembly torque",
+        "kind_disassembly_mid": "disassembly torque",
+        "sending": "Sending {kind} to Excel...",
+        "torque_ready": "{kind} ready \u2014 transfer to Excel.",
+        "transferred": "{kind} {value:.4f} Nm transferred to Excel.",
+        "xfer_failed_title": "Excel transfer failed",
+        "xfer_failed_msg": "The {kind} ({value:.4f} Nm) could not be "
+                           "transferred.\n\n{err}",
+        "error_title": "Error",
+        "confirm_title": "Confirm",
+        # >>> The ONE confirmation text, shown for BD and CF needles alike.
+        "confirm_question": "Has the dosing been completed?\n\n"
+                            "Continue with the process?",
+        "running_title": "Running",
+        "running_msg": "Press Stop and wait for the process to finish "
+                       "before closing.",
+        "stopped_error": "Stopped due to an error.",
+        "ok": "OK",
+        "err_xlwings": "Excel transfer requires xlwings. Install it with "
+                       "'python -m pip install xlwings', keep Excel open, "
+                       "then retry.",
+        "err_no_excel": "No running Excel instance was found.",
+        "err_excel_access": "Could not access Excel. Open the workbook in "
+                            "desktop Excel, select one destination cell, "
+                            "and try again.",
+        "err_no_cell": "Excel does not currently have a worksheet cell "
+                       "selected. Select one cell and click Transfer to "
+                       "Excel again.",
+        "err_one_cell": "Select exactly one Excel cell before transferring "
+                        "the torque.",
+        "err_write": "Excel could not write to the selected cell. Check that "
+                     "the workbook and worksheet are editable, then retry.",
+    },
+    "de": {
+        "dev_pill": "DEV-MODUS",
+        "sim_check": "Simulationsmodus (keine Hardware)",
+        "transfer_btn": "Nach Excel \u00fcbertragen",
+        "show_graph": "Diagramm anzeigen",
+        "needle_box": "Nadelkonfiguration & Grenzwerte",
+        "option": "Option {n}:",
+        "fast_limit": "Schnellgrenze:",
+        "target": "Ziel:",
+        "cycle_box": "Zyklussteuerung",
+        "start": "\u25B6   Start",
+        "stop": "\u25A0   Stopp",
+        "progress_fmt": "Zyklusfortschritt: {text}",
+        "ready": "Bereit",
+        "results_box": "Messergebnisse",
+        "assembly_torque": "Montagedrehmoment:",
+        "removal_torque": "Demontagedrehmoment:",
+        "stopping": "Wird gestoppt...",
+        "kind_assembly": "Montagedrehmoment",
+        "kind_assembly_mid": "Montagedrehmoment",
+        "kind_disassembly": "Demontagedrehmoment",
+        "kind_disassembly_mid": "Demontagedrehmoment",
+        "sending": "{kind} wird an Excel gesendet...",
+        "torque_ready": "{kind} bereit \u2013 nach Excel \u00fcbertragen.",
+        "transferred": "{kind} {value:.4f} Nm nach Excel \u00fcbertragen.",
+        "xfer_failed_title": "Excel-\u00dcbertragung fehlgeschlagen",
+        "xfer_failed_msg": "Das {kind} ({value:.4f} Nm) konnte nicht "
+                           "\u00fcbertragen werden.\n\n{err}",
+        "error_title": "Fehler",
+        "confirm_title": "Best\u00e4tigen",
+        # >>> The ONE confirmation text, shown for BD and CF needles alike.
+        "confirm_question": "Wurde die Dosierung abgeschlossen?\n\n"
+                            "Mit dem Prozess fortfahren?",
+        "running_title": "L\u00e4uft",
+        "running_msg": "Bitte \u201eStopp\u201c dr\u00fccken und warten, bis der "
+                       "Prozess beendet ist, bevor das Fenster geschlossen "
+                       "wird.",
+        "stopped_error": "Wegen eines Fehlers gestoppt.",
+        "ok": "OK",
+        "err_xlwings": "F\u00fcr die Excel-\u00dcbertragung wird xlwings "
+                       "ben\u00f6tigt. Installation mit "
+                       "'python -m pip install xlwings', Excel ge\u00f6ffnet "
+                       "lassen und erneut versuchen.",
+        "err_no_excel": "Es wurde keine laufende Excel-Instanz gefunden.",
+        "err_excel_access": "Auf Excel konnte nicht zugegriffen werden. "
+                            "Arbeitsmappe in der Desktop-Version von Excel "
+                            "\u00f6ffnen, eine Zielzelle ausw\u00e4hlen und "
+                            "erneut versuchen.",
+        "err_no_cell": "In Excel ist derzeit keine Tabellenzelle "
+                       "ausgew\u00e4hlt. Eine Zelle ausw\u00e4hlen und erneut "
+                       "auf \u201eNach Excel \u00fcbertragen\u201c klicken.",
+        "err_one_cell": "Vor der \u00dcbertragung des Drehmoments genau eine "
+                        "Excel-Zelle ausw\u00e4hlen.",
+        "err_write": "Excel konnte nicht in die ausgew\u00e4hlte Zelle "
+                     "schreiben. Pr\u00fcfen, ob Arbeitsmappe und "
+                     "Tabellenblatt bearbeitbar sind, und erneut versuchen.",
+    },
+}
+
+# Optional: texts that come from process.py (status line / error popups) are
+# English. Add exact-match translations here; anything not listed is shown
+# unchanged. Example:  "Homing...": "Referenzfahrt...",
+PROCESS_TEXT = {
+    "de": {
+    },
+}
+
+
+LANGUAGE_NAMES = {"en": "English", "de": "Deutsch"}
+
+
+def T(key, **kw):
+    s = STRINGS.get(LANG, STRINGS["en"]).get(key)
+    if s is None:
+        s = STRINGS["en"][key]
+    return s.format(**kw) if kw else s
+
+
+def tr_process(text):
+    """Translate a text coming from process.py (falls back to the original)."""
+    return PROCESS_TEXT.get(LANG, {}).get(text, text)
+
+
+def kind_name(kind, mid=False):
+    return T(f"kind_{kind}" + ("_mid" if mid else ""))
+
+
+def display_name(name):
+    """Needle name as shown on screen ('BD needle' -> 'BD-Nadel' in German).
+    The original name stays the internal key."""
+    if LANG == "de":
+        return re.sub(r"\s*needle", " Nadel", name, flags=re.I)
+    return name
+
+
+# ------------------------------------------------- saved language preference
+def settings_path():
+    """Per-user settings file (never inside the install folder, which may be
+    read-only, e.g. C:\\Program Files)."""
+    if sys.platform.startswith("win"):
+        base = Path(os.environ.get("APPDATA") or Path.home())
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "TorqueMeasurementApp" / "settings.json"
+
+
+def load_saved_language():
+    try:
+        lang = json.loads(settings_path().read_text(encoding="utf-8")).get("language")
+        return lang if lang in STRINGS else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def save_language(lang):
+    try:
+        path = settings_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"language": lang}), encoding="utf-8")
+    except OSError:
+        pass  # not fatal: the language simply is not remembered
+
 
 # ---------------------------------------------------------------- look & feel
 FONT = "Segoe UI"
@@ -123,7 +321,6 @@ class App:
     def __init__(self, root, dev_mode=False):
         self.root = root
         self.dev_mode = dev_mode
-        root.title("Torque Measurement App" + ("  [DEV MODE]" if dev_mode else ""))
         root.geometry("1040x600")
         try:
             root.iconbitmap(resource_path("ico/ypsn.ico"))
@@ -159,10 +356,29 @@ class App:
         self.assembly_value_var = tk.StringVar(value="--.--")
         self.removal_value_var = tk.StringVar(value="--.--")
         self.excel_var = tk.StringVar(value="")
-        self.status_var = tk.StringVar(value="Ready")
-        self.progress_text_var = tk.StringVar(value="Cycle Progress: Ready")
+        self.status_var = tk.StringVar(value=T("ready"))
+        self.progress_text_var = tk.StringVar(
+            value=T("progress_fmt", text=T("ready")))
         self.percent_var = tk.StringVar(value="0%")
+        self._progress = 0.0
 
+        self._build_ui()
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(50, self._poll)
+
+    # ------------------------------------------------------------ build UI
+    def _build_ui(self):
+        """(Re)build every widget in the current language. Called once at
+        start-up and again after each language change; all state lives in
+        self / the tk variables, so nothing is lost."""
+        root = self.root
+        dev_mode = self.dev_mode
+        for w in root.winfo_children():
+            if not isinstance(w, tk.Toplevel):  # keep open popups alone
+                w.destroy()
+        self.cards = {}
+        self.torque_btns = {}
+        root.title(APP_NAME + ("  [DEV MODE]" if dev_mode else ""))
         P = self.PAD
 
         # ================= BOTTOM (packed first so it stays at the edge)
@@ -172,13 +388,13 @@ class App:
         bottom = tk.Frame(root, bg=BG)
         bottom.pack(side="bottom", fill="x", padx=P, pady=(6, 12))
         self.transfer_btn = ColorButton(
-            bottom, text="Transfer to Excel", width=190, height=46,
+            bottom, text=T("transfer_btn"), width=200, height=46,
             command=self.transfer_to_excel, bg=SLATE, state="disabled",
             font=(FONT, 12))
         self.transfer_btn.pack(side="left")
         if dev_mode:
             self.graph_btn = ColorButton(
-                bottom, text="Show graph", width=190, height=46,
+                bottom, text=T("show_graph"), width=190, height=46,
                 command=self.show_graph, bg=SLATE, state="disabled",
                 font=(FONT, 12))
             self.graph_btn.pack(side="left", padx=(14, 0))
@@ -189,19 +405,25 @@ class App:
         # ================= TOP BAR
         top = tk.Frame(root, bg=BG)
         top.pack(side="top", fill="x", padx=P, pady=(12, 4))
+        # Language button: shows the language it will switch TO.
+        self.lang_btn = ColorButton(
+            top, text=LANGUAGE_NAMES.get(self._next_lang(), self._next_lang()),
+            command=self.switch_language, bg=SLATE, width=120, height=36,
+            font=(FONT, 11))
+        self.lang_btn.pack(side="right", padx=(10, 0))
         if dev_mode:
-            ttk.Checkbutton(top, text="Simulation mode (no hardware)",
+            ttk.Checkbutton(top, text=T("sim_check"),
                             variable=self.sim_var,
                             style="Big.TCheckbutton").pack(side="left")
             pill = tk.Canvas(top, width=132, height=40, bg=BG,
                              highlightthickness=0)
             _round_rect(pill, 1, 1, 131, 39, 18, fill=AMBER, outline=AMBER)
-            pill.create_text(66, 20, text="DEV MODE", fill="white",
+            pill.create_text(66, 20, text=T("dev_pill"), fill="white",
                              font=(FONT, 12, "bold"))
             pill.pack(side="right")
 
         # ================= NEEDLE CONFIGURATION & LIMITS
-        needle_box = ttk.LabelFrame(root, text="Needle Configuration & Limits",
+        needle_box = ttk.LabelFrame(root, text=T("needle_box"),
                                     style="Group.TLabelframe", padding=(14, 6, 14, 14))
         needle_box.pack(side="top", fill="x", padx=P, pady=(4, 0))
         needle_box.columnconfigure(0, weight=1, uniform="cards")
@@ -210,14 +432,14 @@ class App:
         self._build_needle_cards(needle_box)
 
         # ================= CYCLE CONTROL
-        cycle_box = ttk.LabelFrame(root, text="Cycle Control",
+        cycle_box = ttk.LabelFrame(root, text=T("cycle_box"),
                                    style="Group.TLabelframe", padding=(14, 6, 14, 12))
         cycle_box.pack(side="top", fill="x", padx=P, pady=(12, 0))
-        self.start_btn = ColorButton(cycle_box, text="\u25B6   Start",
+        self.start_btn = ColorButton(cycle_box, text=T("start"),
                                      command=self.start, bg=GREEN,
                                      width=126, height=52)
         self.start_btn.grid(row=0, column=0, rowspan=2, padx=(0, 14))
-        self.stop_btn = ColorButton(cycle_box, text="\u25A0   Stop",
+        self.stop_btn = ColorButton(cycle_box, text=T("stop"),
                                     command=self.stop, bg=RED,
                                     state="disabled", width=126, height=52)
         self.stop_btn.grid(row=0, column=1, rowspan=2, padx=(0, 22))
@@ -233,21 +455,31 @@ class App:
         cycle_box.columnconfigure(2, weight=1)
 
         # ================= MEASUREMENT RESULTS (copyable values)
-        res_box = ttk.LabelFrame(root, text="Measurement Results",
+        res_box = ttk.LabelFrame(root, text=T("results_box"),
                                  style="Group.TLabelframe", padding=(14, 4, 14, 8))
         res_box.pack(side="top", fill="x", padx=P, pady=(12, 0))
-        res_box.columnconfigure(0, minsize=215)  # label column (fixed)
+        res_box.columnconfigure(0, minsize=290)  # label column (fixed)
         res_box.columnconfigure(1, minsize=150)  # value column (fixed)
         res_box.columnconfigure(2, minsize=40)  # unit column  (fixed)
         label_font = (FONT, 16, "bold")
-        self._torque_row(res_box, 0, "Assembly torque:",
+        self._torque_row(res_box, 0, T("assembly_torque"),
                          self.assembly_value_var, label_font)
-        self._torque_row(res_box, 1, "Removal torque:",
+        self._torque_row(res_box, 1, T("removal_torque"),
                          self.removal_value_var, label_font)
 
         self._refresh_cards()
-        root.protocol("WM_DELETE_WINDOW", self.on_close)
-        root.after(50, self._poll)
+
+        # restore button / progress states (matters after a language change)
+        self._set_progress(self._progress)
+        self.start_btn.config(state="disabled" if self.running else "normal")
+        self.stop_btn.config(state="normal" if self.running else "disabled")
+        self.lang_btn.config(state="disabled" if self.running else "normal")
+        self.transfer_btn.config(
+            state="normal" if self.transfer_kind else "disabled")
+        if self.graph_btn:
+            self.graph_btn.config(
+                state="normal" if (not self.running and
+                                   (self.graph or self.png_path)) else "disabled")
 
     # ------------------------------------------------------------- styling
     @staticmethod
@@ -305,7 +537,7 @@ class App:
         head.pack(fill="x", padx=14, pady=(10, 2))
         icon = tk.Canvas(head, width=24, height=24, highlightthickness=0)
         icon.pack(side="left")
-        title = tk.Label(head, text=bd_name, font=(FONT, 16, "bold"))
+        title = tk.Label(head, text=display_name(bd_name), font=(FONT, 16, "bold"))
         title.pack(side="left", padx=(8, 0))
         body = tk.Frame(card)
         body.pack(fill="x", padx=14, pady=(0, 10))
@@ -316,16 +548,16 @@ class App:
         body_labels = []
         for r, (key, cfg) in enumerate(BD_TORQUE_OPTIONS.items()):
             rb = tk.Radiobutton(
-                body, text=f"Option {r + 1}:", variable=self.torque_var,
+                body, text=T("option", n=r + 1), variable=self.torque_var,
                 value=key, font=(FONT, 12), anchor="w", bd=0,
                 highlightthickness=0, command=lambda k=key: self.select_torque_option(k))
             rb.grid(row=r, column=0, sticky="w", pady=2)
             self.torque_btns[key] = rb
             lab = []
             for col, (t, bold) in enumerate((
-                    ("Fast limit:", False),
+                    (T("fast_limit"), False),
                     (f"{cfg['fast_torque']:g} Nm", True),
-                    ("Target:", False),
+                    (T("target"), False),
                     (f"{cfg['target_force']:g} Nm", True)), start=1):
                 w = tk.Label(body, text=t, anchor="w",
                              font=(FONT, 12, "bold" if bold else "normal"))
@@ -336,37 +568,21 @@ class App:
             frame=card, icon=icon, title=title, kind="bd",
             frames=[head, body], labels=[title] + [w for l in body_labels for w in l])
 
-        # ---------- fixed (CF) card
-        for n in other:
-            cfg = NEEDLE_TYPES[n]
-            fast = cfg.get("fast_torque", 0.03)
-            target = cfg.get("target_force", 0.03)
+        # ---------- fixed (CF) card  (only the first non-BD needle is shown)
+        for n in other[:1]:
             card = tk.Frame(parent, highlightthickness=2, bd=0)
             card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
             head = tk.Frame(card)
-            head.pack(fill="x", padx=14, pady=(10, 2))
+            head.pack(fill="x", padx=14, pady=(10, 10))
             icon = tk.Canvas(head, width=24, height=24, highlightthickness=0)
             icon.pack(side="left")
-            title = tk.Label(head, text=n, font=(FONT, 16, "bold"))
+            title = tk.Label(head, text=display_name(n), font=(FONT, 16, "bold"))
             title.pack(side="left", padx=(8, 0))
-            body = tk.Frame(card)
-            body.pack(fill="x", padx=14, pady=(8, 10))
-            chips, texts = [], []
-            for n in other:
-                card = tk.Frame(parent, highlightthickness=2, bd=0)
-                card.grid(row=0, column=1, sticky="nsew", padx=(8, 0))
-                head = tk.Frame(card)
-                head.pack(fill="x", padx=14, pady=(10, 10))
-                icon = tk.Canvas(head, width=24, height=24, highlightthickness=0)
-                icon.pack(side="left")
-                title = tk.Label(head, text=n, font=(FONT, 16, "bold"))
-                title.pack(side="left", padx=(8, 0))
-                self.cards[n] = dict(
-                    frame=card, icon=icon, title=title, kind="fixed", chips=[],
-                    frames=[head], labels=[title])
-                break
+            self.cards[n] = dict(
+                frame=card, icon=icon, title=title, kind="fixed", chips=[],
+                frames=[head], labels=[title])
 
-                # clicking anywhere on a card (except the radio buttons) selects it
+        # clicking anywhere on a card (except the radio buttons) selects it
         for n, c in self.cards.items():
             self._bind_click(c["frame"], n)
 
@@ -412,6 +628,7 @@ class App:
         return entry
 
     def _set_progress(self, frac):
+        self._progress = frac
         self.bar["value"] = frac * 100
         self.percent_var.set(f"{round(frac * 100)}%")
 
@@ -423,6 +640,7 @@ class App:
         self.png_path = None
         self.start_btn.config(state="disabled")
         self.stop_btn.config(state="normal")
+        self.lang_btn.config(state="disabled")
         if self.graph_btn:
             self.graph_btn.config(state="disabled")
         self._set_progress(0)
@@ -456,6 +674,28 @@ class App:
         self.torque_var.set(key)
         self._refresh_torque_buttons()
 
+    @staticmethod
+    def _next_lang():
+        langs = list(STRINGS)
+        return langs[(langs.index(LANG) + 1) % len(langs)]
+
+    def switch_language(self):
+        """Switch to the next language, remember it and rebuild the window.
+        Locked while a cycle is running."""
+        global LANG
+        if self.running:
+            return
+        status_was_ready = self.status_var.get() == T("ready")
+        LANG = self._next_lang()
+        save_language(LANG)
+        self.excel_var.set("")
+        if status_was_ready:
+            self.status_var.set(T("ready"))
+            self.progress_text_var.set(T("progress_fmt", text=T("ready")))
+        # Rebuild after the click handler has returned (the clicked button
+        # is destroyed by the rebuild).
+        self.root.after(10, self._build_ui)
+
     def _refresh_torque_buttons(self):
         """Radio buttons are only usable while the BD needle is selected."""
         bd = NEEDLE_TYPES[self.needle]["mode"] == "bd"
@@ -476,7 +716,7 @@ class App:
         self.transfer_kind = None
         self.transfer_value = None
         self.transfer_btn.config(state="disabled")
-        self.status_var.set("Stopping...")
+        self.status_var.set(T("stopping"))
 
     @staticmethod
     def _write_to_selected_excel_cell(value):
@@ -484,35 +724,24 @@ class App:
         try:
             import xlwings as xw
         except ImportError as exc:
-            raise RuntimeError(
-                "Excel transfer requires xlwings. Install it with "
-                "'python -m pip install xlwings', keep Excel open, then retry."
-            ) from exc
+            raise RuntimeError(T("err_xlwings")) from exc
 
         try:
             if xw.apps.count == 0:
-                raise RuntimeError("No running Excel instance was found.")
+                raise RuntimeError(T("err_no_excel"))
             try:
                 app = xw.apps.active
             except Exception:
                 app = xw.apps[0]
             selection = app.selection
         except Exception as exc:
-            raise RuntimeError(
-                "Could not access Excel. Open the workbook in desktop Excel, "
-                "select one destination cell, and try again."
-            ) from exc
+            raise RuntimeError(T("err_excel_access")) from exc
 
         if not isinstance(selection, xw.Range):
-            raise RuntimeError(
-                "Excel does not currently have a worksheet cell selected. "
-                "Select one cell and click Transfer to Excel again."
-            )
+            raise RuntimeError(T("err_no_cell"))
         try:
             if selection.count != 1:
-                raise RuntimeError(
-                    "Select exactly one Excel cell before transferring the torque."
-                )
+                raise RuntimeError(T("err_one_cell"))
 
             selection.value = round(float(value), 4)
 
@@ -521,10 +750,7 @@ class App:
         except RuntimeError:
             raise
         except Exception as exc:
-            raise RuntimeError(
-                "Excel could not write to the selected cell. Check that the "
-                "workbook and worksheet are editable, then retry."
-            ) from exc
+            raise RuntimeError(T("err_write")) from exc
 
     def transfer_to_excel(self):
         """Hand the torque to a background thread and let the process continue."""
@@ -542,7 +768,7 @@ class App:
         self.transfer_kind = None
         self.transfer_value = None
         self.transfer_btn.config(state="disabled")
-        self.excel_var.set(f"Sending {kind} torque to Excel...")
+        self.excel_var.set(T("sending", kind=kind_name(kind, mid=True)))
 
         # Release the process right away, whether or not the write succeeds.
         if box is not None:
@@ -580,7 +806,7 @@ class App:
         win.resizable(False, False)
         ttk.Label(win, text=message, wraplength=380, justify="left",
                   padding=(16, 16, 16, 8)).pack()
-        ttk.Button(win, text="OK", width=10,
+        ttk.Button(win, text=T("ok"), width=10,
                    command=win.destroy).pack(pady=(0, 14))
         self._error_windows.add(win)
         win.bind("<Destroy>",
@@ -603,16 +829,19 @@ class App:
 
     def on_close(self):
         if self.running:
-            messagebox.showwarning("Running", "Press Stop and wait for the "
-                                              "process to finish before closing.")
+            messagebox.showwarning(T("running_title"), T("running_msg"))
             return
         self.root.destroy()
 
     # ------------------------------------------------------ worker thread
-    def _ask_yes_no(self, question):
-        """Called from the worker thread; the popup is shown by the GUI thread."""
+    def _ask_yes_no(self, _question=None):
+        """Called from the worker thread; the popup is shown by the GUI thread.
+
+        The question text coming from process.py is deliberately ignored:
+        the confirmation always shows the same text (T('confirm_question')),
+        regardless of needle type and in the selected language."""
         box = {"event": threading.Event(), "answer": False}
-        self.q.put(("ask", question, box))
+        self.q.put(("ask", T("confirm_question"), box))
         box["event"].wait()
         return box["answer"]
 
@@ -663,7 +892,7 @@ class App:
             proc.run()
             self.q.put(("done", (proc.graph, proc.png_path)))
         except Exception as e:
-            self.q.put(("status", "Stopped due to an error."))
+            self.q.put(("status", T("stopped_error")))
             self.q.put(("error", f"{type(e).__name__}: {e}"))
             self.q.put(("done", (None, None)))
 
@@ -673,8 +902,9 @@ class App:
             while True:
                 kind, *data = self.q.get_nowait()
                 if kind == "status":
-                    self.status_var.set(data[0])
-                    self.progress_text_var.set(f"Cycle Progress: {data[0]}")
+                    text = tr_process(data[0])
+                    self.status_var.set(text)
+                    self.progress_text_var.set(T("progress_fmt", text=text))
                 elif kind == "progress":
                     self._set_progress(data[0])
                 elif kind == "torque":
@@ -699,19 +929,20 @@ class App:
                     self.transfer_value = value
                     self.transfer_btn.config(state="normal")
                     self.status_var.set(
-                        f"{torque_kind.capitalize()} torque ready — transfer to Excel.")
+                        T("torque_ready", kind=kind_name(torque_kind)))
                 elif kind == "excel_result":
                     torque_kind, value, err = data
                     if err is None:
                         self.excel_var.set(
-                            f"{torque_kind.capitalize()} torque {value:.4f} Nm "
-                            f"transferred to Excel.")
+                            T("transferred", kind=kind_name(torque_kind),
+                              value=value))
                     else:
                         self.excel_var.set("")
                         self._show_error_popup(
-                            "Excel transfer failed",
-                            f"The {torque_kind} torque ({value:.4f} Nm) "
-                            f"could not be transferred.\n\n{err}")
+                            T("xfer_failed_title"),
+                            T("xfer_failed_msg",
+                              kind=kind_name(torque_kind, mid=True),
+                              value=value, err=err))
                         # Re-arm for a manual retry, unless a newer torque
                         # is already waiting.
                         if self.transfer_kind is None and not self.stop_event.is_set():
@@ -719,7 +950,7 @@ class App:
                             self.transfer_value = value
                             self.transfer_btn.config(state="normal")
                 elif kind == "error":
-                    self._show_error_popup("Error", data[0])
+                    self._show_error_popup(T("error_title"), tr_process(data[0]))
                 elif kind == "ask":
                     # Shown after the loop, and only once no error popup is open.
                     self._pending_asks.append(
@@ -729,6 +960,7 @@ class App:
                     self.graph, self.png_path = data[0]
                     self.start_btn.config(state="normal")
                     self.stop_btn.config(state="disabled")
+                    self.lang_btn.config(state="normal")
                     if self.graph_btn and (self.graph or self.png_path):  # dev only
                         self.graph_btn.config(state="normal")
         except queue.Empty:
@@ -740,7 +972,7 @@ class App:
                 and time.monotonic() >= self._pending_asks[0][2]):
             question, box, _ready = self._pending_asks.pop(0)
             box["answer"] = messagebox.askyesno(
-                "Confirm", question, parent=self.root)
+                T("confirm_title"), question, parent=self.root)
             box["event"].set()
 
         self.root.after(50, self._poll)
@@ -750,7 +982,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--dev", action="store_true",
                         help="dev mode: enables simulation checkbox and graph button")
+    parser.add_argument("--lang", choices=sorted(STRINGS), default=None,
+                        help="start-up language (en / de); overrides the "
+                             "saved choice")
     args = parser.parse_args()
+    env_lang = os.environ.get("TORQUE_APP_LANG", "").lower()
+    LANG = (args.lang or load_saved_language()
+            or (env_lang if env_lang in STRINGS else None) or "en")
 
     root = tk.Tk()
     App(root, dev_mode=args.dev)
